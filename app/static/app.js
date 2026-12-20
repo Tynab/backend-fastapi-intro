@@ -1,9 +1,10 @@
 const $ = (id) => document.getElementById(id);
-const state = { user: null, users: [], tasks: [], filter: "all", register: false, editingId: null };
+const state = { user: null, users: [], tasks: [], totalTasks: 0, filter: "all", register: false, editingId: null };
+const TASK_PAGE_SIZE = 500;
 const statusNames = { todo: "Cần làm", doing: "Đang làm", done: "Hoàn thành" };
 const priorityNames = { low: "Thấp", medium: "Trung bình", high: "Cao" };
 
-async function api(path, options = {}) {
+async function api(path, { meta = false, ...options } = {}) {
   const response = await fetch(`/api${path}`, {
     credentials: "same-origin",
     ...options,
@@ -21,7 +22,26 @@ async function api(path, options = {}) {
     const detail = Array.isArray(data.detail) ? data.detail.map((x) => x.msg).join("; ") : data.detail;
     throw new Error(detail || `Yêu cầu thất bại (${response.status})`);
   }
-  return data;
+  return meta ? { data, headers: response.headers } : data;
+}
+
+// Khóa nút trong lúc yêu cầu của chính nó đang chạy, để bấm đúp không tạo dữ liệu trùng.
+async function withBusy(button, action) {
+  button.disabled = true;
+  try { return await action(); }
+  finally { button.disabled = false; }
+}
+
+async function loadUsers() {
+  state.users = await api("/users");
+  renderAssignees();
+}
+
+async function loadTasks() {
+  const { data, headers } = await api(`/tasks?limit=${TASK_PAGE_SIZE}`, { meta: true });
+  state.tasks = data;
+  state.totalTasks = Number(headers.get("X-Total-Count")) || data.length;
+  renderTasks();
 }
 
 function showAuth(message = "") {
@@ -31,6 +51,8 @@ function showAuth(message = "") {
   $("auth-view").classList.remove("hidden");
   $("app-view").classList.add("hidden");
   $("logout").classList.add("hidden");
+  $("account").classList.add("hidden");
+  if ($("account-dialog").open) $("account-dialog").close();
   $("whoami").textContent = "";
 }
 
@@ -39,15 +61,12 @@ async function showApp(user) {
   $("auth-view").classList.add("hidden");
   $("app-view").classList.remove("hidden");
   $("logout").classList.remove("hidden");
+  $("account").classList.remove("hidden");
   $("whoami").textContent = user.name;
   try {
-    const [users, tasks, history, health] = await Promise.all([
-      api("/users"), api("/tasks"), api("/chat/history"), api("/health"),
+    const [history, health] = await Promise.all([
+      api("/chat/history"), api("/health"), loadUsers(), loadTasks(),
     ]);
-    state.users = users;
-    state.tasks = tasks;
-    renderAssignees();
-    renderTasks();
     renderHistory(history);
     $("ai-banner").textContent = health.ai_mode === "demo"
       ? "Chế độ demo: chatbot trả lời theo quy tắc mẫu, chưa gọi OpenAI."
@@ -81,9 +100,13 @@ function renderTasks() {
     empty.className = "empty";
     empty.textContent = "Chưa có công việc trong nhóm này.";
     list.append(empty);
+    $("task-count").textContent = "";
     return;
   }
   for (const task of filtered) list.append(makeTaskCard(task));
+  $("task-count").textContent = state.totalTasks > state.tasks.length
+    ? `Đang hiển thị ${state.tasks.length} trên ${state.totalTasks} công việc mới nhất.`
+    : "";
 }
 
 function makeTaskCard(task) {
@@ -152,12 +175,30 @@ function makeTaskCard(task) {
       } catch (error) { $("task-error").textContent = error.message; }
     });
     actions.append(remove);
+  } else {
+    const giveBack = document.createElement("button");
+    giveBack.className = "secondary small";
+    giveBack.textContent = "Trả lại";
+    giveBack.title = "Trả việc này lại cho người giao";
+    giveBack.addEventListener("click", async () => {
+      if (!confirm(`Trả công việc “${task.title}” lại cho người giao?`)) return;
+      await withBusy(giveBack, async () => {
+        try {
+          await api(`/tasks/${task.id}`, { method: "PATCH", body: JSON.stringify({ assignee_id: task.created_by_id }) });
+          state.tasks = state.tasks.filter((item) => item.id !== task.id);
+          state.totalTasks = Math.max(0, state.totalTasks - 1);
+          renderTasks();
+        } catch (error) { $("task-error").textContent = error.message; }
+      });
+    });
+    actions.append(giveBack);
   }
   card.append(actions);
   return card;
 }
 
-function openEdit(task) {
+async function openEdit(task) {
+  try { await loadUsers(); } catch { /* dùng danh sách đang có */ }
   state.editingId = task.id;
   $("edit-title").value = task.title;
   $("edit-description").value = task.description;
@@ -177,10 +218,10 @@ function openEdit(task) {
 }
 
 $("close-edit").addEventListener("click", () => $("edit-dialog").close());
-$("edit-form").addEventListener("submit", async (event) => {
+$("edit-form").addEventListener("submit", (event) => {
   event.preventDefault();
   $("edit-error").textContent = "";
-  try {
+  withBusy(event.submitter || $("edit-form").querySelector("button[type=submit]"), async () => { try {
     const updated = await api(`/tasks/${state.editingId}`, { method: "PATCH", body: JSON.stringify({
       title: $("edit-title").value.trim(),
       description: $("edit-description").value.trim(),
@@ -191,7 +232,7 @@ $("edit-form").addEventListener("submit", async (event) => {
     state.tasks = state.tasks.map((item) => item.id === updated.id ? updated : item);
     $("edit-dialog").close();
     renderTasks();
-  } catch (error) { $("edit-error").textContent = error.message; }
+  } catch (error) { $("edit-error").textContent = error.message; } });
 });
 
 function addBubble(role, content) {
@@ -221,40 +262,83 @@ function setAuthMode(register) {
   $("auth-submit").firstChild.textContent = register ? "Tạo tài khoản " : "Đăng nhập ";
   $("auth-error").textContent = "";
 }
-$("auth-form").addEventListener("submit", async (event) => {
+$("auth-form").addEventListener("submit", (event) => {
   event.preventDefault();
   $("auth-error").textContent = "";
   const email = $("email").value.trim();
   const password = $("password").value;
-  try {
+  withBusy($("auth-submit"), async () => { try {
     if (state.register) await api("/auth/register", { method: "POST", body: JSON.stringify({ name: $("name").value.trim(), email, password }) });
     const user = await api("/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
     $("password").value = "";
     await showApp(user);
-  } catch (error) { $("auth-error").textContent = error.message; }
+  } catch (error) { $("auth-error").textContent = error.message; } });
 });
 $("logout").addEventListener("click", async () => {
   await api("/auth/logout", { method: "POST" }).catch(() => {});
   showAuth();
 });
-$("task-form").addEventListener("submit", async (event) => {
+$("task-form").addEventListener("submit", (event) => {
   event.preventDefault();
   $("task-error").textContent = "";
-  try {
+  withBusy($("task-form").querySelector("button[type=submit]"), async () => { try {
     const task = await api("/tasks", { method: "POST", body: JSON.stringify({
       title: $("task-title").value.trim(), description: $("task-description").value.trim(),
       assignee_id: Number($("task-assignee").value), priority: $("task-priority").value,
       due_date: $("task-due").value || null,
     }) });
     state.tasks.unshift(task);
+    state.totalTasks += 1;
     $("task-form").reset();
     $("task-assignee").value = String(state.user.id);
     renderTasks();
-  } catch (error) { $("task-error").textContent = error.message; }
+  } catch (error) { $("task-error").textContent = error.message; } });
 });
-$("refresh-tasks").addEventListener("click", async () => {
-  try { state.tasks = await api("/tasks"); renderTasks(); }
+$("refresh-tasks").addEventListener("click", () => withBusy($("refresh-tasks"), async () => {
+  $("task-error").textContent = "";
+  try { await Promise.all([loadUsers(), loadTasks()]); }
   catch (error) { $("task-error").textContent = error.message; }
+}));
+$("clear-chat").addEventListener("click", () => {
+  if (!confirm("Xóa toàn bộ lịch sử trò chuyện với trợ lý?")) return;
+  withBusy($("clear-chat"), async () => {
+    try { await api("/chat/history", { method: "DELETE" }); renderHistory([]); }
+    catch (error) { $("chat-error").textContent = error.message; }
+  });
+});
+$("account").addEventListener("click", () => {
+  $("password-form").reset();
+  $("delete-account-form").reset();
+  $("password-message").textContent = "";
+  $("delete-message").textContent = "";
+  $("account-dialog").showModal();
+});
+$("close-account").addEventListener("click", () => $("account-dialog").close());
+$("password-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const message = $("password-message");
+  message.textContent = "";
+  withBusy($("password-form").querySelector("button[type=submit]"), async () => {
+    try {
+      await api("/auth/password", { method: "POST", body: JSON.stringify({
+        current_password: $("current-password").value, new_password: $("new-password").value,
+      }) });
+      $("password-form").reset();
+      message.className = "muted-note";
+      message.textContent = "Đã đổi mật khẩu. Các phiên đăng nhập khác đã bị đăng xuất.";
+    } catch (error) { message.className = "error"; message.textContent = error.message; }
+  });
+});
+$("delete-account-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  $("delete-message").textContent = "";
+  if (!confirm("Xóa vĩnh viễn tài khoản này? Không thể hoàn tác.")) return;
+  withBusy($("delete-account-form").querySelector("button[type=submit]"), async () => {
+    try {
+      await api("/auth/me", { method: "DELETE", body: JSON.stringify({ password: $("delete-password").value }) });
+      showAuth("Tài khoản đã được xóa.");
+    } catch (error) { $("delete-message").textContent = error.message; }
+  });
 });
 document.querySelectorAll(".filter").forEach((button) => button.addEventListener("click", () => {
   state.filter = button.dataset.filter;

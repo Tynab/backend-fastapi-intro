@@ -69,3 +69,14 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(12))
     content: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
+
+
+class LoginFailure(Base):
+    """Một lần đăng nhập sai. Lưu trong database để mọi worker/server cùng đếm."""
+
+    __tablename__ = "login_failures"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), index=True)
+    ip: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, index=True)

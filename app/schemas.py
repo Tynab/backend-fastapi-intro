@@ -1,6 +1,6 @@
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_serializer, field_validator
 
 from .models import TaskPriority, TaskStatus
 
@@ -19,8 +19,22 @@ class RegisterIn(BaseModel):
         return value
 
 
+def as_utc(value: datetime) -> datetime:
+    # Database lưu giờ UTC không kèm múi giờ; trả ra API dạng có múi giờ để client không hiểu nhầm.
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 class LoginIn(BaseModel):
     email: EmailStr
+    password: str = Field(min_length=1, max_length=128)
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=10, max_length=128)
+
+
+class AccountDeleteIn(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
@@ -88,6 +102,10 @@ class TaskOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @field_serializer("created_at", "updated_at")
+    def serialize_utc(self, value: datetime) -> datetime:
+        return as_utc(value)
+
 
 class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
@@ -103,3 +121,7 @@ class ChatMessageOut(BaseModel):
     role: str
     content: str
     created_at: datetime
+
+    @field_serializer("created_at")
+    def serialize_utc(self, value: datetime) -> datetime:
+        return as_utc(value)

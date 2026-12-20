@@ -20,6 +20,7 @@ def test_registration_login_and_task_permissions(app, account):
     assert outsider.delete(f"/api/tasks/{task_id}").status_code == 404
     assert worker.patch(f"/api/tasks/{task_id}", json={"title": "Sửa lén"}).status_code == 403
     assert worker.patch(f"/api/tasks/{task_id}", json={"status": "doing", "priority": "low"}).status_code == 403
+    assert worker.patch(f"/api/tasks/{task_id}", json={"assignee_id": user_id(outsider)}).status_code == 403
     assert worker.patch(f"/api/tasks/{task_id}", json={"status": "doing"}).json()["status"] == "doing"
     assert worker.delete(f"/api/tasks/{task_id}").status_code == 403
     assert owner.delete(f"/api/tasks/{task_id}").status_code == 204
@@ -100,3 +101,42 @@ def test_list_is_newest_first_and_missing_task_is_404(app, account):
     assert lan.get("/api/tasks/9999").status_code == 404
     assert lan.patch("/api/tasks/9999", json={"status": "done"}).status_code == 404
     assert lan.delete("/api/tasks/9999").status_code == 404
+
+
+def test_assignee_can_give_task_back(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    minh = account(app, "Minh", "minh@example.com")
+    task = lan.post("/api/tasks", json={"title": "Giao nhầm", "assignee_id": user_id(minh)}).json()
+    returned = minh.patch(f"/api/tasks/{task['id']}", json={"assignee_id": task["created_by_id"]})
+    assert returned.status_code == 200
+    assert returned.json()["assignee_id"] == user_id(lan)
+    assert minh.get("/api/tasks").json() == []
+    assert minh.get(f"/api/tasks/{task['id']}").status_code == 404
+
+
+def test_pagination_and_status_filter(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    ids = [lan.post("/api/tasks", json={"title": f"Việc {index}"}).json()["id"] for index in range(5)]
+    lan.patch(f"/api/tasks/{ids[0]}", json={"status": "done"})
+
+    page = lan.get("/api/tasks", params={"limit": 2})
+    assert page.headers["x-total-count"] == "5"
+    assert [task["id"] for task in page.json()] == [ids[4], ids[3]]
+    second = lan.get("/api/tasks", params={"limit": 2, "offset": 2})
+    assert [task["id"] for task in second.json()] == [ids[2], ids[1]]
+
+    done = lan.get("/api/tasks", params={"status": "done"})
+    assert done.headers["x-total-count"] == "1"
+    assert [task["id"] for task in done.json()] == [ids[0]]
+
+    assert lan.get("/api/tasks", params={"limit": 0}).status_code == 422
+    assert lan.get("/api/tasks", params={"limit": 501}).status_code == 422
+    assert lan.get("/api/tasks", params={"offset": -1}).status_code == 422
+    assert lan.get("/api/tasks", params={"status": "late"}).status_code == 422
+
+
+def test_timestamps_are_returned_in_utc(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    task = lan.post("/api/tasks", json={"title": "Giờ"}).json()
+    for field in ("created_at", "updated_at"):
+        assert task[field].endswith("Z") or task[field].endswith("+00:00"), task[field]
