@@ -3,12 +3,12 @@ import threading
 from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from openai import OpenAIError
+from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAIError
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..dependencies import current_user, get_db
-from ..models import ChatMessage, Task, TaskPriority, TaskStatus, User, now_utc
+from ..models import ChatMessage, ChatUsage, Task, TaskPriority, TaskStatus, User, now_utc
 from ..schemas import ChatIn, ChatMessageOut, ChatOut
 from ..task_service import visible_tasks_query
 
@@ -56,20 +56,23 @@ def context_tasks_query(user_id: int):
     )
 
 
-def _admit_question(db: Session, user: User, message: str, settings):
-    """Kiểm tra giới hạn, rồi lưu câu hỏi. Trả về dữ liệu cần gửi cho AI."""
+def _admit_question(db: Session, user: User, settings):
+    """Kiểm tra giới hạn rồi ghi một lượt dùng. Trả về lượt dùng và dữ liệu cần gửi cho AI."""
     # Khóa dòng của người dùng (PostgreSQL: SELECT ... FOR UPDATE) để các bước đếm và ghi
     # dưới đây không chạy chồng lên nhau giữa nhiều yêu cầu, kể cả khi có nhiều worker.
     db.execute(select(User.id).where(User.id == user.id).with_for_update())
     now = now_utc()
-    last = db.scalar(select(ChatMessage).where(ChatMessage.user_id == user.id).order_by(ChatMessage.id.desc()).limit(1))
-    if last is not None and last.role == "user" and last.created_at > now - PENDING_TIMEOUT:
+    pending = db.scalar(select(func.count(ChatUsage.id)).where(
+        ChatUsage.user_id == user.id,
+        ChatUsage.completed_at.is_(None),
+        ChatUsage.created_at > now - PENDING_TIMEOUT,
+    ))
+    if pending:
         db.rollback()
         raise HTTPException(status_code=429, detail="Câu hỏi trước vẫn đang được xử lý")
-    calls = db.scalar(select(func.count(ChatMessage.id)).where(
-        ChatMessage.user_id == user.id,
-        ChatMessage.role == "user",
-        ChatMessage.created_at >= now - timedelta(hours=1),
+    calls = db.scalar(select(func.count(ChatUsage.id)).where(
+        ChatUsage.user_id == user.id,
+        ChatUsage.created_at >= now - timedelta(hours=1),
     ))
     if calls >= settings.ai_max_requests_per_hour:
         db.rollback()
@@ -79,12 +82,22 @@ def _admit_question(db: Session, user: User, message: str, settings):
     tasks = db.scalars(context_tasks_query(user.id).limit(CONTEXT_TASK_LIMIT)).all()
     history = list(reversed(db.scalars(select(ChatMessage).where(ChatMessage.user_id == user.id)
                                        .order_by(ChatMessage.id.desc()).limit(HISTORY_LIMIT)).all()))
-    question = ChatMessage(user_id=user.id, role="user", content=message)
-    db.add(question)
-    # Lưu câu hỏi trước khi gọi AI: nó được tính vào giới hạn ngay, và kết nối database
+    usage = ChatUsage(user_id=user.id, created_at=now)
+    db.add(usage)
+    # Ghi lượt dùng trước khi gọi AI: nó được tính vào giới hạn ngay, và kết nối database
     # được trả về pool trong lúc chờ AI trả lời (có thể tới 20 giây).
     db.commit()
-    return history, tasks, total_tasks, question
+    return usage, history, tasks, total_tasks
+
+
+def provider_was_not_billed(error: Exception) -> bool:
+    """Lỗi mà OpenAI chưa xử lý câu hỏi (bị từ chối, không kết nối được) thì trả lại lượt.
+
+    Hết thời gian chờ hoặc trả lời rỗng (ví dụ hết token) vẫn có thể bị tính tiền, nên vẫn tính lượt.
+    """
+    if isinstance(error, APITimeoutError):
+        return False
+    return isinstance(error, APIStatusError | APIConnectionError)
 
 
 @router.post("", response_model=ChatOut)
@@ -94,7 +107,7 @@ def chat(payload: ChatIn, request: Request, db: Session = Depends(get_db), user:
         raise HTTPException(status_code=503, detail="Chưa cấu hình OPENAI_API_KEY")
 
     with _admission_lock:
-        history, tasks, total_tasks, question = _admit_question(db, user, payload.message, settings)
+        usage, history, tasks, total_tasks = _admit_question(db, user, settings)
 
     try:
         reply = request.app.state.chat_provider(
@@ -102,16 +115,25 @@ def chat(payload: ChatIn, request: Request, db: Session = Depends(get_db), user:
             api_key=settings.openai_api_key, model=settings.openai_model,
             max_output_tokens=settings.openai_max_output_tokens, total_tasks=total_tasks,
         )
-    except (OpenAIError, RuntimeError) as error:
-        logger.warning("Chat provider failed for user %s: %s: %s", user.id, type(error).__name__, error)
-        db.delete(question)  # Lỗi phía AI không bị tính lượt.
+    except Exception as error:
+        refunded = provider_was_not_billed(error)
+        if refunded:
+            db.delete(usage)
+        else:
+            usage.completed_at = now_utc()
+            db.add(usage)
         db.commit()
-        raise HTTPException(status_code=502, detail="Dịch vụ AI tạm thời không khả dụng") from None
-    except Exception:
+        if isinstance(error, OpenAIError | RuntimeError):
+            logger.warning("Chat provider failed for user %s (refunded=%s): %s: %s",
+                           user.id, refunded, type(error).__name__, error)
+            raise HTTPException(status_code=502, detail="Dịch vụ AI tạm thời không khả dụng") from None
         logger.exception("Unexpected chat provider error for user %s", user.id)
-        db.delete(question)
-        db.commit()
         raise
-    db.add(ChatMessage(user_id=user.id, role="assistant", content=reply))
+    usage.completed_at = now_utc()
+    db.add(usage)
+    db.add_all([
+        ChatMessage(user_id=user.id, role="user", content=payload.message),
+        ChatMessage(user_id=user.id, role="assistant", content=reply),
+    ])
     db.commit()
     return ChatOut(reply=reply)

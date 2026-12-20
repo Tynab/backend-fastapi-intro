@@ -34,7 +34,7 @@ async def lifespan(app: FastAPI):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
-    app = FastAPI(title="TaskFlow AI", version="1.2.0", lifespan=lifespan)
+    app = FastAPI(title="TaskFlow AI", version="1.3.0", lifespan=lifespan)
     engine, session_factory = make_session_factory(settings.database_url)
     app.state.engine = engine
     app.state.session_factory = session_factory

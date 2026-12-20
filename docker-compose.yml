@@ -32,6 +32,11 @@ services:
       REGISTRATION_ENABLED: ${REGISTRATION_ENABLED:-true}
       ALLOWED_EMAIL_DOMAINS: ${ALLOWED_EMAIL_DOMAINS:-}
       PASSWORD_HASH_CONCURRENCY: ${PASSWORD_HASH_CONCURRENCY:-4}
+      REGISTER_MAX_PER_HOUR: ${REGISTER_MAX_PER_HOUR:-20}
+      AUTO_MIGRATE: ${AUTO_MIGRATE:-true}
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
+      # IP của reverse proxy được tin để đọc X-Forwarded-Proto/For (uvicorn đọc biến này).
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
     ports:
       - "127.0.0.1:8000:8000"
 

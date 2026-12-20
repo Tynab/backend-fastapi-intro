@@ -22,7 +22,11 @@ async def check_request_origin(request: Request, call_next):
         origin = request.headers.get("origin")
         if origin:
             parsed = urlsplit(origin)
-            if (parsed.scheme, parsed.netloc) != (request.url.scheme, request.url.netloc):
+            same_host = (parsed.scheme, parsed.netloc) == (request.url.scheme, request.url.netloc)
+            # Sau reverse proxy, scheme/Host server nhìn thấy có thể khác địa chỉ người dùng mở;
+            # TRUSTED_ORIGINS liệt kê địa chỉ công khai thật của trang.
+            trusted = origin.rstrip("/").lower() in request.app.state.settings.trusted_origins
+            if not (same_host or trusted):
                 return JSONResponse(status_code=403, content={"detail": "Nguồn yêu cầu không hợp lệ"})
         elif request.headers.get("sec-fetch-site") == "cross-site":
             return JSONResponse(status_code=403, content={"detail": "Nguồn yêu cầu không hợp lệ"})

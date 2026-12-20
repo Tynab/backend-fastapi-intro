@@ -17,7 +17,10 @@ depends_on: str | Sequence[str] | None = None
 
 
 def upgrade() -> None:
-    op.create_index("ix_login_sessions_expires_at", "login_sessions", ["expires_at"])
+    # Database tạo bằng bản trước khi có Alembic (PR #1) đã có sẵn index này qua create_all().
+    existing = {index["name"] for index in sa.inspect(op.get_bind()).get_indexes("login_sessions")}
+    if "ix_login_sessions_expires_at" not in existing:
+        op.create_index("ix_login_sessions_expires_at", "login_sessions", ["expires_at"])
     op.create_table(
         "login_failures",
         sa.Column("id", sa.Integer(), primary_key=True),
