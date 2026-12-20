@@ -6,11 +6,17 @@ const priorityNames = { low: "Thấp", medium: "Trung bình", high: "Cao" };
 async function api(path, options = {}) {
   const response = await fetch(`/api${path}`, {
     credentials: "same-origin",
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
   });
   if (response.status === 204) return null;
   const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && state.user) {
+    // Phiên hết hạn hoặc đã bị thu hồi: quay về màn hình đăng nhập thay vì báo lỗi rời rạc.
+    const message = "Phiên đăng nhập đã hết hạn, hãy đăng nhập lại";
+    showAuth(message);
+    throw new Error(message);
+  }
   if (!response.ok) {
     const detail = Array.isArray(data.detail) ? data.detail.map((x) => x.msg).join("; ") : data.detail;
     throw new Error(detail || `Yêu cầu thất bại (${response.status})`);
@@ -18,8 +24,10 @@ async function api(path, options = {}) {
   return data;
 }
 
-function showAuth() {
+function showAuth(message = "") {
   state.user = null;
+  if ($("edit-dialog").open) $("edit-dialog").close();
+  $("auth-error").textContent = typeof message === "string" ? message : "";
   $("auth-view").classList.remove("hidden");
   $("app-view").classList.add("hidden");
   $("logout").classList.add("hidden");

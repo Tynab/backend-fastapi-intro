@@ -1,0 +1,35 @@
+# Chạy cả ứng dụng và PostgreSQL: docker compose up --build
+# Cần file .env có POSTGRES_PASSWORD (xem .env.example).
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: taskflow
+      POSTGRES_USER: taskflow
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Hãy đặt POSTGRES_PASSWORD trong file .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U taskflow -d taskflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://taskflow:${POSTGRES_PASSWORD}@db:5432/taskflow
+      AI_MODE: ${AI_MODE:-openai}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-5-mini}
+      AI_MAX_REQUESTS_PER_HOUR: ${AI_MAX_REQUESTS_PER_HOUR:-30}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      LOGIN_MAX_FAILURES: ${LOGIN_MAX_FAILURES:-10}
+    ports:
+      - "127.0.0.1:8000:8000"
+
+volumes:
+  db-data:

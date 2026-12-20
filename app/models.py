@@ -1,7 +1,7 @@
-from datetime import date, datetime, timezone
-from enum import Enum
+from datetime import UTC, date, datetime
+from enum import StrEnum
 
-from sqlalchemy import Date, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Date, DateTime, ForeignKey, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -9,16 +9,16 @@ from .database import Base
 
 def now_utc() -> datetime:
     # SQLite stores naive datetimes; all application timestamps are UTC.
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
-class TaskStatus(str, Enum):
+class TaskStatus(StrEnum):
     todo = "todo"
     doing = "doing"
     done = "done"
 
 
-class TaskPriority(str, Enum):
+class TaskPriority(StrEnum):
     low = "low"
     medium = "medium"
     high = "high"
@@ -40,7 +40,7 @@ class LoginSession(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
 
 
 class Task(Base):

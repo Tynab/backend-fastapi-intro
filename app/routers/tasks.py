@@ -4,15 +4,16 @@ from sqlalchemy.orm import Session
 
 from ..dependencies import current_user, get_db
 from ..models import Task, User, now_utc
-from ..schemas import TaskCreate, TaskOut, TaskUpdate
+from ..schemas import TaskCreate, TaskOut, TaskUpdate, UserBrief
 from ..task_service import visible_task, visible_tasks_query
 
 router = APIRouter(prefix="/api", tags=["tasks"])
 
 
-@router.get("/users")
+@router.get("/users", response_model=list[UserBrief])
 def users(db: Session = Depends(get_db), _: User = Depends(current_user)):
-    return [{"id": user.id, "name": user.name} for user in db.scalars(select(User).order_by(User.name)).all()]
+    """Chỉ trả ID và tên để chọn người được giao, không lộ email."""
+    return db.scalars(select(User).order_by(User.name, User.id)).all()
 
 
 @router.get("/tasks", response_model=list[TaskOut])
