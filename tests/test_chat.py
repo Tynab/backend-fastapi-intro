@@ -1,9 +1,13 @@
+import logging
+from datetime import timedelta
+
 import pytest
 from fastapi.testclient import TestClient
 from openai import APIConnectionError
+from sqlalchemy import select
 
 from app import ai_service
-from app.models import ChatMessage, Task, User
+from app.models import ChatMessage, Task, User, now_utc
 
 
 def test_chat_only_receives_visible_tasks_and_has_limit(app, account):
@@ -60,19 +64,97 @@ def test_provider_error_returns_502_and_saves_nothing(app, account):
     assert lan.post("/api/chat", json={"message": "Thử lại"}).status_code == 200
 
 
+def add_pending_question(app, user_id: int, minutes_ago: float = 0) -> None:
+    with app.state.session_factory() as db:
+        db.add(ChatMessage(user_id=user_id, role="user", content="Đang chờ",
+                           created_at=now_utc() - timedelta(minutes=minutes_ago)))
+        db.commit()
+
+
 def test_one_question_at_a_time_per_user(app, account):
     lan = account(app, "Lan", "lan@example.com")
     minh = account(app, "Minh", "minh@example.com")
-    lan_id = lan.get("/api/auth/me").json()["id"]
-    locks = app.state.chat_locks
-    assert locks.acquire(lan_id)
-    try:
-        busy = lan.post("/api/chat", json={"message": "Xin chào"})
-        assert busy.status_code == 429
-        assert minh.post("/api/chat", json={"message": "Xin chào"}).status_code == 200
-    finally:
-        locks.release(lan_id)
+    add_pending_question(app, lan.get("/api/auth/me").json()["id"])
+    busy = lan.post("/api/chat", json={"message": "Xin chào"})
+    assert busy.status_code == 429
+    assert "đang được xử lý" in busy.json()["detail"]
+    assert minh.post("/api/chat", json={"message": "Xin chào"}).status_code == 200
+
+
+def test_stale_pending_question_does_not_block(make_app, account):
+    app = make_app()
+    lan = account(app, "Lan", "lan@example.com")
+    add_pending_question(app, lan.get("/api/auth/me").json()["id"], minutes_ago=3)
     assert lan.post("/api/chat", json={"message": "Xin chào"}).status_code == 200
+
+
+def test_question_counts_while_waiting_for_ai(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    stored = []
+
+    def slow_provider(message, history, tasks, **kwargs):
+        with app.state.session_factory() as db:
+            stored.extend(db.scalars(select(ChatMessage.content)).all())
+        return "OK"
+
+    app.state.chat_provider = slow_provider
+    assert lan.post("/api/chat", json={"message": "Câu hỏi"}).status_code == 200
+    assert stored == ["Câu hỏi"]  # đã được lưu (và tính lượt) trước khi AI trả lời
+
+
+def test_clear_history(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    minh = account(app, "Minh", "minh@example.com")
+    lan.post("/api/chat", json={"message": "Một"})
+    minh.post("/api/chat", json={"message": "Hai"})
+    assert lan.delete("/api/chat/history").status_code == 204
+    assert lan.get("/api/chat/history").json() == []
+    assert len(minh.get("/api/chat/history").json()) == 2
+    history = minh.get("/api/chat/history").json()
+    assert history[0]["created_at"].endswith(("Z", "+00:00"))
+
+
+def test_context_prefers_open_urgent_tasks(app, account, monkeypatch):
+    from app.routers import chat as chat_router
+
+    monkeypatch.setattr(chat_router, "CONTEXT_TASK_LIMIT", 3)
+    lan = account(app, "Lan", "lan@example.com")
+    created = {}
+    for title, extra in [
+        ("Xong rồi", {"priority": "high"}),
+        ("Thấp", {"priority": "low"}),
+        ("Cao, hạn xa", {"priority": "high", "due_date": "2027-06-01"}),
+        ("Cao, hạn gần", {"priority": "high", "due_date": "2027-01-01"}),
+        ("Cao, chưa hạn", {"priority": "high"}),
+        ("Trung bình", {}),
+    ]:
+        created[title] = lan.post("/api/tasks", json={"title": title, **extra}).json()["id"]
+    lan.patch(f"/api/tasks/{created['Xong rồi']}", json={"status": "done"})
+    seen = {}
+
+    def provider(message, history, tasks, **kwargs):
+        seen["titles"] = [task.title for task in tasks]
+        seen["kwargs"] = kwargs
+        return "OK"
+
+    app.state.chat_provider = provider
+    assert lan.post("/api/chat", json={"message": "Ưu tiên?"}).status_code == 200
+    assert seen["titles"] == ["Cao, hạn gần", "Cao, hạn xa", "Cao, chưa hạn"]
+    assert seen["kwargs"]["total_tasks"] == 6
+    assert seen["kwargs"]["max_output_tokens"] == 2000
+
+
+def test_provider_failure_is_logged(app, account, caplog):
+    lan = account(app, "Lan", "lan@example.com")
+
+    def broken_provider(*args, **kwargs):
+        raise RuntimeError("Model không trả về nội dung (status=incomplete)")
+
+    app.state.chat_provider = broken_provider
+    with caplog.at_level(logging.WARNING, logger="taskflow.chat"):
+        assert lan.post("/api/chat", json={"message": "Xin chào"}).status_code == 502
+    assert "status=incomplete" in caplog.text
+    assert "Xin chào" not in caplog.text
 
 
 def test_lock_is_released_after_errors(app, account):
@@ -102,11 +184,14 @@ def test_demo_provider_summarises_open_high_priority_tasks():
 
 def test_task_context_is_bounded():
     owner = User(name="Lan", email="lan@example.com", password_hash="x")
-    task = Task(id=1, title="t" * 500, description="d" * 900, status="todo", priority="low", assignee=owner)
+    task = Task(id=1, title="t" * 500, description="d" * 900, status="todo", priority="low", assignee=owner, creator=owner)
     context = ai_service.task_context([task])
     assert "t" * 160 in context and "t" * 161 not in context
     assert "d" * 300 in context and "d" * 301 not in context
     assert '"assignee": "Lan"' in context
+    assert '"created_by": "Lan"' in context
+    assert "quan trọng nhất" not in context
+    assert "có 120 công việc" in ai_service.task_context([task], total=120)
 
 
 class FakeClientFactory:
@@ -129,19 +214,37 @@ class FakeClientFactory:
 def test_openai_adapter_uses_responses_api_and_bounded_context(monkeypatch):
     fake = FakeClientFactory("  Gợi ý hoàn thành việc.  ")
     monkeypatch.setattr(ai_service, "OpenAI", fake)
+    monkeypatch.setattr(ai_service, "_clients", {})
     history = [ChatMessage(role="user", content="Trước đó"), ChatMessage(role="assistant", content="Trả lời")]
-    reply = ai_service.ask_openai("Hôm nay làm gì?", history, [], api_key="test-key", model="test-model")
+    reply = ai_service.ask_openai("Hôm nay làm gì?", history, [], api_key="test-key", model="test-model", max_output_tokens=500)
     assert reply == "Gợi ý hoàn thành việc."
     assert fake.captured["model"] == "test-model"
     assert fake.captured["store"] is False
     assert fake.captured["instructions"] == ai_service.INSTRUCTIONS
     assert fake.captured["client"]["api_key"] == "test-key"
     assert fake.captured["client"]["timeout"] == 20.0
+    assert fake.captured["max_output_tokens"] == 500
     assert [item["role"] for item in fake.captured["input"]] == ["user", "assistant", "user"]
     assert "Chưa có công việc nào" in fake.captured["input"][-1]["content"]
 
 
 def test_openai_adapter_rejects_empty_reply(monkeypatch):
     monkeypatch.setattr(ai_service, "OpenAI", FakeClientFactory("   "))
+    monkeypatch.setattr(ai_service, "_clients", {})
     with pytest.raises(RuntimeError):
         ai_service.ask_openai("Xin chào", [], [], api_key="k", model="m")
+
+
+def test_openai_client_is_reused_per_key(monkeypatch):
+    created = []
+
+    def factory(**kwargs):
+        created.append(kwargs["api_key"])
+        return object()
+
+    monkeypatch.setattr(ai_service, "OpenAI", factory)
+    monkeypatch.setattr(ai_service, "_clients", {})
+    first = ai_service.get_client("key-a")
+    assert ai_service.get_client("key-a") is first
+    ai_service.get_client("key-b")
+    assert created == ["key-a", "key-b"]

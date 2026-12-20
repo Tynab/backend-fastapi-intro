@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..dependencies import current_user, get_db
-from ..models import Task, User, now_utc
+from ..models import Task, TaskStatus, User, now_utc
 from ..schemas import TaskCreate, TaskOut, TaskUpdate, UserBrief
 from ..task_service import visible_task, visible_tasks_query
 
@@ -17,9 +17,20 @@ def users(db: Session = Depends(get_db), _: User = Depends(current_user)):
 
 
 @router.get("/tasks", response_model=list[TaskOut])
-def list_tasks(db: Session = Depends(get_db), user: User = Depends(current_user)):
-    query = visible_tasks_query(user.id).order_by(Task.created_at.desc(), Task.id.desc())
-    return db.scalars(query).all()
+def list_tasks(
+    response: Response,
+    status: TaskStatus | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    """Liệt kê việc mới nhất trước. Tổng số việc (trước khi phân trang) nằm ở header X-Total-Count."""
+    query = visible_tasks_query(user.id)
+    if status is not None:
+        query = query.where(Task.status == status.value)
+    response.headers["X-Total-Count"] = str(db.scalar(select(func.count()).select_from(query.subquery())))
+    return db.scalars(query.order_by(Task.created_at.desc(), Task.id.desc()).limit(limit).offset(offset)).all()
 
 
 @router.post("/tasks", response_model=TaskOut, status_code=201)
@@ -43,12 +54,19 @@ def get_task(task_id: int, db: Session = Depends(get_db), user: User = Depends(c
     return visible_task(task_id, db, user)
 
 
+def assignee_may_change(changes: dict, task: Task) -> bool:
+    """Người được giao chỉ được đổi trạng thái, hoặc trả việc lại cho người giao."""
+    if set(changes) == {"status"}:
+        return True
+    return set(changes) == {"assignee_id"} and changes["assignee_id"] == task.created_by_id
+
+
 @router.patch("/tasks/{task_id}", response_model=TaskOut)
 def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db), user: User = Depends(current_user)):
     task = visible_task(task_id, db, user)
     changes = payload.model_dump(exclude_unset=True)
-    if user.id != task.created_by_id and set(changes) != {"status"}:
-        raise HTTPException(status_code=403, detail="Người được giao chỉ được đổi trạng thái")
+    if user.id != task.created_by_id and not assignee_may_change(changes, task):
+        raise HTTPException(status_code=403, detail="Người được giao chỉ được đổi trạng thái hoặc trả lại việc")
     for field, value in changes.items():
         if field != "due_date" and value is None:
             raise HTTPException(status_code=422, detail=f"{field} không được để trống")

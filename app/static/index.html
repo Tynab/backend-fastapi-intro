@@ -10,7 +10,7 @@
   <div class="shell">
     <header class="topbar">
       <a class="brand" href="/"> <span class="brand-mark">✓</span> TaskFlow <span class="brand-ai">AI</span></a>
-      <div class="top-actions"><span id="whoami"></span><button id="logout" class="link-button hidden">Đăng xuất</button></div>
+      <div class="top-actions"><span id="whoami"></span><button id="account" class="link-button hidden" type="button">Tài khoản</button><button id="logout" class="link-button hidden" type="button">Đăng xuất</button></div>
     </header>
 
     <main id="auth-view" class="auth-wrap">
@@ -49,9 +49,10 @@
           <p id="task-error" class="error" role="alert"></p>
           <div class="filter-row"><button class="filter active" data-filter="all">Tất cả</button><button class="filter" data-filter="todo">Cần làm</button><button class="filter" data-filter="doing">Đang làm</button><button class="filter" data-filter="done">Hoàn thành</button></div>
           <div id="task-list" class="task-list"></div>
+          <p id="task-count" class="muted-note"></p>
         </section>
         <section class="panel chat-panel">
-          <div class="panel-heading"><div><div class="ai-icon">✦</div><h2>Trợ lý công việc</h2><p>Hỏi về công việc của bạn, ưu tiên và tiến độ.</p></div></div>
+          <div class="panel-heading"><div><div class="ai-icon">✦</div><h2>Trợ lý công việc</h2><p>Hỏi về công việc của bạn, ưu tiên và tiến độ.</p></div><button id="clear-chat" class="secondary small" type="button">Xóa lịch sử</button></div>
           <div id="ai-banner" class="ai-banner"></div>
           <div id="chat-messages" class="chat-messages"></div>
           <form id="chat-form" class="chat-form"><textarea id="chat-input" rows="2" maxlength="2000" placeholder="Hôm nay tôi nên ưu tiên việc gì?" required></textarea><button class="primary" type="submit">Gửi ↗</button></form>
@@ -68,6 +69,23 @@
         <label>Hạn hoàn thành<input id="edit-due" type="date"></label>
         <p id="edit-error" class="error" role="alert"></p>
         <button class="primary" type="submit">Lưu thay đổi</button>
+      </form>
+    </dialog>
+    <dialog id="account-dialog" class="edit-dialog">
+      <div class="dialog-title"><h2>Tài khoản</h2><button id="close-account" type="button" aria-label="Đóng">×</button></div>
+      <form id="password-form">
+        <h3>Đổi mật khẩu</h3>
+        <label>Mật khẩu hiện tại<input id="current-password" type="password" autocomplete="current-password" maxlength="128" required></label>
+        <label>Mật khẩu mới (từ 10 ký tự)<input id="new-password" type="password" autocomplete="new-password" minlength="10" maxlength="128" required></label>
+        <p id="password-message" class="error" role="alert"></p>
+        <button class="primary" type="submit">Đổi mật khẩu</button>
+      </form>
+      <form id="delete-account-form" class="danger-zone">
+        <h3>Xóa tài khoản</h3>
+        <p>Xóa vĩnh viễn tài khoản, lịch sử chat và những việc bạn đã tạo. Việc người khác giao cho bạn được trả lại người giao.</p>
+        <label>Nhập mật khẩu để xác nhận<input id="delete-password" type="password" autocomplete="current-password" maxlength="128" required></label>
+        <p id="delete-message" class="error" role="alert"></p>
+        <button class="delete-button" type="submit">Xóa tài khoản</button>
       </form>
     </dialog>
     <footer>Dự án thực hành FastAPI · <a href="/docs" target="_blank" rel="noopener">Xem API docs ↗</a></footer>

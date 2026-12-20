@@ -1,11 +1,12 @@
+import secrets
 from datetime import timedelta
 
 from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 
-from app.models import LoginSession, User, now_utc
-from app.security import LoginThrottle, hash_password, hash_token, verify_password
+from app.models import LoginFailure, LoginSession, Task, User, now_utc
+from app.security import HashingSlots, hash_password, hash_token, verify_password
 from tests.conftest import PASSWORD
 
 
@@ -138,18 +139,124 @@ def test_successful_login_resets_failures(make_app, account):
     assert client.post("/api/auth/login", json={"email": "lan@example.com", "password": PASSWORD}).status_code == 200
 
 
-def test_login_throttle_window_expires():
-    now = [1000.0]
-    throttle = LoginThrottle(max_failures=2, window_seconds=60, clock=lambda: now[0])
-    key = ("lan@example.com", "10.0.0.1")
-    throttle.record_failure(key)
-    throttle.record_failure(key)
-    assert throttle.retry_after(key) == 61
-    assert throttle.retry_after(("lan@example.com", "10.0.0.2")) == 0
-    now[0] += 30
-    assert 0 < throttle.retry_after(key) <= 31
-    now[0] += 31
-    assert throttle.retry_after(key) == 0
+def add_failures(app, count: int, *, email: str = "lan@example.com", ip: str = "testclient", age_minutes: int = 0):
+    with app.state.session_factory() as db:
+        created = now_utc() - timedelta(minutes=age_minutes)
+        db.add_all([LoginFailure(email=email, ip=ip, created_at=created) for _ in range(count)])
+        db.commit()
+
+
+def login(client, email="lan@example.com", password=PASSWORD):
+    return client.post("/api/auth/login", json={"email": email, "password": password})
+
+
+def test_old_failures_leave_the_window(make_app, account):
+    app = make_app(login_max_failures=3)
+    client = account(app, "Lan", "lan@example.com")
+    add_failures(app, 3, age_minutes=16)
+    assert login(client).status_code == 200
+    add_failures(app, 3, age_minutes=10)
+    blocked = login(client)
+    assert blocked.status_code == 429
+    assert 0 < int(blocked.headers["retry-after"]) <= 5 * 60 + 1
+
+
+def test_failures_from_many_ips_lock_the_account(make_app, account):
+    app = make_app(login_max_failures=2)  # giới hạn rộng = 2 x 5 = 10
+    client = account(app, "Lan", "lan@example.com")
+    for index in range(10):
+        add_failures(app, 1, ip=f"10.0.0.{index}")
+    assert login(client).status_code == 429
+
+
+def test_failures_on_many_emails_block_the_ip(make_app, account):
+    app = make_app(login_max_failures=2)
+    client = account(app, "Lan", "lan@example.com")
+    for index in range(10):
+        add_failures(app, 1, email=f"user{index}@example.com")
+    assert login(client).status_code == 429
+
+
+def test_old_failures_are_purged(make_app, account):
+    app = make_app(login_max_failures=3)
+    client = account(app, "Lan", "lan@example.com")
+    add_failures(app, 5, email="old@example.com", age_minutes=30)
+    login(client, password="incorrect")
+    with app.state.session_factory() as db:
+        assert db.scalar(select(func.count(LoginFailure.id))) == 1
+
+
+def test_busy_password_hashing_returns_503(app, monkeypatch):
+    import app.security as security
+
+    monkeypatch.setattr(security, "HASH_WAIT_SECONDS", 0.01)
+    app.state.hashing_slots = HashingSlots(1)
+    with app.state.hashing_slots:
+        response = login(TestClient(app))
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert login(TestClient(app)).status_code == 401
+
+
+def test_registration_can_be_closed(make_app):
+    app = make_app(registration_enabled=False)
+    response = TestClient(app).post("/api/auth/register", json={"name": "Lan", "email": "lan@example.com", "password": PASSWORD})
+    assert response.status_code == 403
+
+
+def test_registration_limited_to_allowed_domains(make_app):
+    app = make_app(allowed_email_domains=("@Company.vn", " partner.vn "))
+    client = TestClient(app)
+    def register(email):
+        return client.post("/api/auth/register", json={"name": "Lan", "email": email, "password": PASSWORD})
+    assert register("lan@gmail.com").status_code == 403
+    assert register("lan@evilcompany.vn").status_code == 403
+    assert register("lan@company.vn").status_code == 201
+    assert register("minh@PARTNER.vn").status_code == 201
+
+
+def test_change_password_logs_out_other_sessions(app, account):
+    phone = account(app, "Lan", "lan@example.com")
+    laptop = TestClient(app)
+    assert login(laptop).status_code == 200
+    new_password = secrets.token_urlsafe(16)
+    wrong_password = secrets.token_urlsafe(16)
+
+    def change(current, new):
+        return laptop.post("/api/auth/password", json={"current_password": current, "new_password": new})
+
+    assert change(wrong_password, new_password).status_code == 403
+    assert change(PASSWORD, new_password[:5]).status_code == 422
+    assert change(PASSWORD, PASSWORD).status_code == 422
+    assert change(PASSWORD, new_password).status_code == 204
+    assert laptop.get("/api/auth/me").status_code == 200
+    assert phone.get("/api/auth/me").status_code == 401
+    assert login(TestClient(app)).status_code == 401
+    assert login(TestClient(app), password=new_password).status_code == 200
+
+
+def test_delete_account(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    minh = account(app, "Minh", "minh@example.com")
+    lan_id = lan.get("/api/auth/me").json()["id"]
+    minh_id = minh.get("/api/auth/me").json()["id"]
+    lan_own = lan.post("/api/tasks", json={"title": "Việc Lan tự tạo", "assignee_id": minh_id}).json()
+    from_minh = minh.post("/api/tasks", json={"title": "Minh giao Lan", "assignee_id": lan_id}).json()
+    lan.post("/api/chat", json={"message": "Xin chào"})
+
+    assert lan.request("DELETE", "/api/auth/me", json={"password": "incorrect"}).status_code == 403
+    response = lan.request("DELETE", "/api/auth/me", json={"password": PASSWORD})
+    assert response.status_code == 204
+    assert lan.get("/api/auth/me").status_code == 401
+    assert minh.get(f"/api/tasks/{lan_own['id']}").status_code == 404
+    returned = minh.get(f"/api/tasks/{from_minh['id']}").json()
+    assert returned["assignee_id"] == minh_id
+    with app.state.session_factory() as db:
+        assert db.get(User, lan_id) is None
+        assert db.scalar(select(func.count(LoginSession.id)).where(LoginSession.user_id == lan_id)) == 0
+        assert db.scalar(select(func.count(Task.id))) == 1
+    assert login(TestClient(app)).status_code == 401
+    assert [user["name"] for user in minh.get("/api/users").json()] == ["Minh"]
 
 
 def test_old_password_hash_is_upgraded_on_login(app):
@@ -162,7 +269,7 @@ def test_old_password_hash_is_upgraded_on_login(app):
     with app.state.session_factory() as db:
         upgraded = db.scalar(select(User.password_hash))
     assert upgraded != weak
-    assert verify_password(upgraded, PASSWORD)
+    assert verify_password(upgraded, PASSWORD, HashingSlots(1))
 
 
 def test_corrupted_password_hash_does_not_crash(app):
@@ -174,5 +281,6 @@ def test_corrupted_password_hash_does_not_crash(app):
 
 
 def test_verify_password_without_hash_is_false():
-    assert verify_password(None, PASSWORD) is False
-    assert verify_password(hash_password(PASSWORD), PASSWORD) is True
+    slots = HashingSlots(1)
+    assert verify_password(None, PASSWORD, slots) is False
+    assert verify_password(hash_password(PASSWORD, slots), PASSWORD, slots) is True
