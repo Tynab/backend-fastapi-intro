@@ -1,7 +1,25 @@
-*env
+# Bí mật và môi trường ảo
+.env
+.env.*
+!.env.example
 .venv/
+venv/
+
+# Python
 __pycache__/
+*.py[cod]
 .pytest_cache/
-*.pyc
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Database SQLite cục bộ
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+
+# Editor và hệ điều hành
+.idea/
+.vscode/
+.DS_Store
