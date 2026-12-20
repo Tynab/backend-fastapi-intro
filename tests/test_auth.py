@@ -5,7 +5,7 @@ from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 
-from app.models import LoginFailure, LoginSession, Task, User, now_utc
+from app.models import LoginFailure, LoginSession, RegisterAttempt, Task, User, now_utc
 from app.security import HashingSlots, hash_password, hash_token, verify_password
 from tests.conftest import PASSWORD
 
@@ -186,16 +186,87 @@ def test_old_failures_are_purged(make_app, account):
         assert db.scalar(select(func.count(LoginFailure.id))) == 1
 
 
-def test_busy_password_hashing_returns_503(app, monkeypatch):
-    import app.security as security
-
-    monkeypatch.setattr(security, "HASH_WAIT_SECONDS", 0.01)
-    app.state.hashing_slots = HashingSlots(1)
-    with app.state.hashing_slots:
+def test_busy_password_hashing_returns_503(app):
+    app.state.hashing_slots = HashingSlots(1, wait_seconds=0.05)
+    app.state.hashing_slots._semaphore.acquire()
+    try:
         response = login(TestClient(app))
+    finally:
+        app.state.hashing_slots._semaphore.release()
     assert response.status_code == 503
     assert response.headers["retry-after"] == "5"
     assert login(TestClient(app)).status_code == 401
+
+
+def test_login_flood_does_not_block_other_endpoints(app, account):
+    import threading
+    import time
+
+    client = account(app, "Lan", "lan@example.com")
+    app.state.hashing_slots = HashingSlots(1, wait_seconds=1.5)
+    app.state.hashing_slots._semaphore.acquire()  # giả lập mọi chỗ băm mật khẩu đang bận
+    results = []
+    waiting = [threading.Thread(target=lambda: results.append(login(TestClient(app)).status_code)) for _ in range(60)]
+    try:
+        for thread in waiting:
+            thread.start()
+        time.sleep(0.2)
+        started = time.monotonic()
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/tasks").status_code == 200
+        assert time.monotonic() - started < 1.0
+    finally:
+        app.state.hashing_slots._semaphore.release()
+        for thread in waiting:
+            thread.join()
+    assert len(results) == 60
+
+
+def test_failure_is_recorded_before_the_password_check(app, account, monkeypatch):
+    import app.routers.auth as auth_router
+
+    client = account(app, "Lan", "lan@example.com")
+    seen = []
+
+    def spy(password_hash, password):
+        with app.state.session_factory() as db:
+            seen.append(db.scalar(select(func.count(LoginFailure.id))))
+        return verify_password(password_hash, password)
+
+    monkeypatch.setattr(auth_router, "verify_password", spy)
+    assert login(client).status_code == 200
+    assert seen == [1]
+    with app.state.session_factory() as db:
+        assert db.scalar(select(func.count(LoginFailure.id))) == 0  # đăng nhập đúng thì xóa
+
+
+def test_password_change_and_delete_are_throttled(make_app, account):
+    app = make_app(login_max_failures=3)
+    client = account(app, "Lan", "lan@example.com")
+    wrong = secrets.token_urlsafe(12)
+    for _ in range(2):
+        attempt = {"current_password": wrong, "new_password": secrets.token_urlsafe(12)}
+        assert client.post("/api/auth/password", json=attempt).status_code == 403
+    assert client.request("DELETE", "/api/auth/me", json={"password": wrong}).status_code == 403
+    blocked = client.post("/api/auth/password", json={"current_password": PASSWORD, "new_password": secrets.token_urlsafe(12)})
+    assert blocked.status_code == 429
+    assert client.request("DELETE", "/api/auth/me", json={"password": PASSWORD}).status_code == 429
+    assert login(TestClient(app)).status_code == 429  # cùng email, cùng IP
+
+
+def test_registration_is_limited_per_ip(make_app):
+    app = make_app(register_max_per_hour=3)
+    client = TestClient(app)
+    def register(index):
+        return client.post("/api/auth/register", json={"name": "Lan", "email": f"u{index}@example.com", "password": PASSWORD})
+    assert [register(index).status_code for index in range(3)] == [201, 201, 201]
+    blocked = register(3)
+    assert blocked.status_code == 429
+    assert int(blocked.headers["retry-after"]) > 0
+    with app.state.session_factory() as db:
+        db.execute(update(RegisterAttempt).values(created_at=now_utc() - timedelta(hours=2)))
+        db.commit()
+    assert register(4).status_code == 201
 
 
 def test_registration_can_be_closed(make_app):
@@ -269,7 +340,7 @@ def test_old_password_hash_is_upgraded_on_login(app):
     with app.state.session_factory() as db:
         upgraded = db.scalar(select(User.password_hash))
     assert upgraded != weak
-    assert verify_password(upgraded, PASSWORD, HashingSlots(1))
+    assert verify_password(upgraded, PASSWORD)
 
 
 def test_corrupted_password_hash_does_not_crash(app):
@@ -281,6 +352,5 @@ def test_corrupted_password_hash_does_not_crash(app):
 
 
 def test_verify_password_without_hash_is_false():
-    slots = HashingSlots(1)
-    assert verify_password(None, PASSWORD, slots) is False
-    assert verify_password(hash_password(PASSWORD, slots), PASSWORD, slots) is True
+    assert verify_password(None, PASSWORD) is False
+    assert verify_password(hash_password(PASSWORD), PASSWORD) is True

@@ -49,7 +49,10 @@ Mở `http://127.0.0.1:8000/`. Dữ liệu nằm trong volume `db-data`; `docker
 | `REGISTRATION_ENABLED` | `true` | `false` để không ai tự tạo tài khoản được nữa |
 | `ALLOWED_EMAIL_DOMAINS` | trống | Chỉ cho đăng ký bằng email thuộc các tên miền này, ví dụ `congty.vn,partner.vn` |
 | `PASSWORD_HASH_CONCURRENCY` | `4` | Số phép băm mật khẩu chạy cùng lúc (mỗi phép khoảng 64 MB RAM) |
+| `REGISTER_MAX_PER_HOUR` | `20` | Số lần gọi đăng ký tối đa từ một IP trong một giờ |
 | `AUTO_MIGRATE` | `true` | Tự nâng cấp schema database bằng Alembic khi server khởi động |
+| `TRUSTED_ORIGINS` | trống | Địa chỉ công khai của trang khi chạy sau reverse proxy, ví dụ `https://taskflow.congty.vn` |
+| `FORWARDED_ALLOW_IPS` | `127.0.0.1` | IP của reverse proxy mà uvicorn tin để đọc header `X-Forwarded-*` |
 | `POSTGRES_PASSWORD` | trống | Chỉ dùng cho Docker Compose, bắt buộc khi chạy Compose |
 
 Giá trị sai (ví dụ `AI_MODE=gpt` hay `COOKIE_SECURE=maybe`) làm server dừng ngay lúc khởi động với thông báo nói rõ biến nào sai, thay vì chạy với cấu hình ngoài ý muốn.
@@ -69,6 +72,8 @@ Việc đổi database **không tự chuyển dữ liệu** từ file SQLite cũ
 ### Thay đổi schema database (Alembic)
 
 Schema được quản lý bằng migration Alembic trong `app/migrations/versions/`. Khi server khởi động, nó tự nâng database lên bản mới nhất (tắt bằng `AUTO_MIGRATE=false`). Database tạo bằng phiên bản cũ của dự án (trước khi có Alembic) được nhận ra và nâng cấp tự động, không mất dữ liệu.
+
+Trên PostgreSQL, nhiều worker hoặc container khởi động cùng lúc sẽ lần lượt chạy migration nhờ một advisory lock, nên chỉ worker đầu tiên thực sự đổi schema. SQLite không có khóa này: nếu chạy nhiều worker với SQLite, đặt `AUTO_MIGRATE=false` và chạy `alembic upgrade head` một lần trước khi khởi động. Với Docker: `docker compose run --rm app alembic upgrade head`.
 
 Khi sửa `app/models.py`, tạo migration mới rồi đọc lại file sinh ra trước khi commit:
 
@@ -150,13 +155,14 @@ Thay `/api/tasks/1` bằng ID công việc nhận được sau khi tạo. Nếu 
 | Trả việc lại cho người giao | Người được giao |
 | Hỏi chatbot, xem và xóa lịch sử chat | Người đã đăng nhập; dữ liệu tách theo tài khoản |
 
-Chatbot nhận tối đa 50 công việc người hỏi được quyền xem, chọn việc chưa xong, ưu tiên cao và hạn gần trước; nếu còn việc bị bỏ ra, model được báo để nói rõ câu trả lời có thể thiếu. Kèm theo là 6 tin nhắn gần nhất và tối đa 2.000 ký tự câu hỏi. Chatbot **chỉ đọc và tư vấn**, không tự sửa database. Giới hạn mặc định 30 lượt gọi/người/giờ để kiểm soát chi phí, và mỗi người chỉ có một câu hỏi được xử lý tại một thời điểm. Câu hỏi được lưu (và tính lượt) trước khi gọi AI, nên gửi dồn nhiều câu cùng lúc, kể cả qua nhiều worker, không vượt được giới hạn. Câu hỏi bị lỗi phía OpenAI không bị tính lượt, và lỗi được ghi log (không kèm nội dung câu hỏi) để tiện điều tra. Chỉ dùng dữ liệu thử nghiệm khi học.
+Chatbot nhận tối đa 50 công việc người hỏi được quyền xem, chọn việc chưa xong, ưu tiên cao và hạn gần trước; nếu còn việc bị bỏ ra, model được báo để nói rõ câu trả lời có thể thiếu. Kèm theo là 6 tin nhắn gần nhất và tối đa 2.000 ký tự câu hỏi. Chatbot **chỉ đọc và tư vấn**, không tự sửa database. Giới hạn mặc định 30 lượt gọi/người/giờ để kiểm soát chi phí, và mỗi người chỉ có một câu hỏi được xử lý tại một thời điểm. Lượt dùng được ghi vào bảng riêng `chat_usage` trước khi gọi AI, nên gửi dồn nhiều câu cùng lúc, kể cả qua nhiều worker, không vượt được giới hạn, và xóa lịch sử chat không làm mất lượt đã dùng. Khi OpenAI từ chối yêu cầu hoặc không kết nối được, lượt đó được trả lại; khi hết thời gian chờ hoặc model trả lời rỗng, lượt vẫn bị tính vì OpenAI có thể đã tính tiền. Mọi lỗi đều được ghi log (không kèm nội dung câu hỏi) để tiện điều tra. Chỉ dùng dữ liệu thử nghiệm khi học.
 
 ### Các lớp bảo vệ có sẵn
 
 - **Mật khẩu:** hash bằng Argon2; hash cũ yếu hơn được nâng cấp tự động khi đăng nhập. Email không tồn tại và mật khẩu sai trả cùng một thông báo, và thời gian phản hồi như nhau.
 - **Đoán mật khẩu:** sau `LOGIN_MAX_FAILURES` lần sai cho cùng email từ cùng IP, đăng nhập bị chặn 15 phút (`429`, kèm `Retry-After`). Ngoài ra một IP sai tổng cộng gấp 5 lần con số đó (dò nhiều email), hoặc một email bị sai gấp 5 lần từ nhiều IP, cũng bị chặn. Các lần sai được lưu trong database nên đếm chung giữa mọi worker và server. Đánh đổi: ai đó cố tình nhập sai đủ nhiều từ nhiều IP có thể làm một tài khoản tạm thời không đăng nhập được trong 15 phút.
-- **Bộ nhớ khi đăng nhập:** mỗi phép băm Argon2 dùng khoảng 64 MB RAM, nên số phép chạy cùng lúc bị giới hạn bởi `PASSWORD_HASH_CONCURRENCY`; khi quá tải, server trả `503` thay vì hết bộ nhớ.
+- **Đổi mật khẩu và xóa tài khoản:** nhập sai mật khẩu hiện tại cũng bị đếm và chặn như đăng nhập, nên người cầm cookie bị lộ không dò được mật khẩu.
+- **Bộ nhớ khi đăng nhập:** mỗi phép băm Argon2 dùng khoảng 64 MB RAM, nên số phép chạy cùng lúc bị giới hạn bởi `PASSWORD_HASH_CONCURRENCY`. Yêu cầu đăng nhập, đăng ký, đổi mật khẩu chờ chỗ trống mà không giữ thread nào, nên các API khác vẫn trả lời bình thường khi có đợt dồn đăng nhập; chờ quá 2 giây thì trả `503`. Mỗi IP chỉ gọi đăng ký được `REGISTER_MAX_PER_HOUR` lần mỗi giờ.
 - **Ai được vào:** đặt `ALLOWED_EMAIL_DOMAINS` để chỉ nhân viên có email công ty đăng ký được, hoặc `REGISTRATION_ENABLED=false` sau khi đã tạo đủ tài khoản. Nếu để đăng ký mở, bất kỳ ai cũng có thể tạo tài khoản và giao việc cho người khác.
 - **Phiên:** token ngẫu nhiên, database chỉ lưu SHA-256 của token. Đăng nhập lại trên cùng trình duyệt thu hồi phiên cũ; phiên hết hạn được dọn khi có người đăng nhập.
 - **CSRF:** cookie `SameSite=Lax`, và mọi yêu cầu ghi có header `Origin` khác domain bị chặn `403`.
@@ -187,7 +193,7 @@ Chatbot nhận tối đa 50 công việc người hỏi được quyền xem, ch
 | `404` | Công việc không tồn tại hoặc bạn không được xem |
 | `409` | Email đã được đăng ký |
 | `422` | Dữ liệu gửi lên không hợp lệ |
-| `429` | Sai mật khẩu quá nhiều lần, hết lượt chatbot trong giờ, hoặc câu hỏi trước chưa trả lời xong |
+| `429` | Sai mật khẩu hoặc đăng ký quá nhiều lần, hết lượt chatbot trong giờ, hoặc câu hỏi trước chưa trả lời xong |
 | `502`, `503` | OpenAI lỗi, chưa cấu hình `OPENAI_API_KEY`, hoặc server đang quá tải băm mật khẩu |
 
 ## Cấu trúc code
@@ -227,7 +233,7 @@ Sơ đồ một yêu cầu: **trình duyệt → router → Pydantic validation 
 
 ```bash
 pip install -r requirements-dev.txt
-pytest                 # 75 test, mỗi test dùng một file SQLite tạm
+pytest                 # 93 test, mỗi test dùng một file SQLite tạm
 ruff check .           # kiểm tra code
 ```
 
@@ -256,6 +262,10 @@ GitHub Actions chạy mỗi khi push lên `main` và với mọi pull request: l
 
 Đây là dự án học tập chạy cục bộ. Trước khi dùng với dữ liệu công ty thật, cần thêm cơ chế mời nhân viên hoặc SSO (ít nhất là `ALLOWED_EMAIL_DOMAINS`), chức năng quên mật khẩu qua email, HTTPS và `COOKIE_SECURE=true`, quản lý bí mật, audit log, quy trình xử lý dữ liệu gửi sang nhà cung cấp AI và kiểm thử bảo mật. SQLite phù hợp để học và demo; PostgreSQL phù hợp hơn khi nhiều nhân viên truy cập đồng thời.
 
-Giới hạn đăng nhập sai và giới hạn chatbot được đếm trong database nên vẫn đúng khi chạy nhiều worker hoặc nhiều server. Riêng `PASSWORD_HASH_CONCURRENCY` tính cho từng tiến trình.
+Giới hạn đăng nhập sai, giới hạn đăng ký và giới hạn chatbot được đếm trong database nên vẫn đúng khi chạy nhiều worker hoặc nhiều server. Riêng `PASSWORD_HASH_CONCURRENCY` tính cho từng tiến trình.
 
-**Khi đặt sau reverse proxy có HTTPS** (Nginx, Caddy, Render, Railway...), server phải biết yêu cầu gốc là `https`, nếu không mọi yêu cầu ghi sẽ bị chặn `403` vì `Origin` không khớp. Chạy uvicorn với `--proxy-headers` và đặt `FORWARDED_ALLOW_IPS` là IP của proxy (image Docker đã bật `--proxy-headers`), đồng thời đặt `COOKIE_SECURE=true`.
+**Khi đặt sau reverse proxy có HTTPS** (Nginx, Caddy, Render, Railway...), server phải biết yêu cầu gốc là `https`, nếu không mọi yêu cầu ghi sẽ bị chặn `403` vì `Origin` không khớp. Cần ba việc:
+
+1. Chạy uvicorn với `--proxy-headers` (image Docker đã bật) và đặt `FORWARDED_ALLOW_IPS` là IP của proxy, để server biết yêu cầu gốc là `https`.
+2. Đặt `TRUSTED_ORIGINS` là địa chỉ công khai của trang, ví dụ `https://taskflow.congty.vn`. Cần vì uvicorn không đọc `X-Forwarded-Host`, mà Nginx mặc định gửi `Host` là địa chỉ nội bộ. Với Nginx, có thể thay bằng `proxy_set_header Host $host;`.
+3. Đặt `COOKIE_SECURE=true`.

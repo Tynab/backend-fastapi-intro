@@ -21,12 +21,14 @@ class Settings:
     registration_enabled: bool = True
     allowed_email_domains: tuple[str, ...] = ()
     password_hash_concurrency: int = 4
+    register_max_per_hour: int = 20
+    trusted_origins: tuple[str, ...] = ()
     auto_migrate: bool = True
 
     def __post_init__(self) -> None:
         if self.ai_mode not in AI_MODES:
             raise ValueError(f"AI_MODE phải là một trong {sorted(AI_MODES)}, nhận được {self.ai_mode!r}")
-        for name in ("ai_max_requests_per_hour", "login_max_failures", "password_hash_concurrency"):
+        for name in ("ai_max_requests_per_hour", "login_max_failures", "password_hash_concurrency", "register_max_per_hour"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name.upper()} phải lớn hơn 0")
         if self.openai_max_output_tokens < 16:
@@ -35,6 +37,16 @@ class Settings:
             self, "allowed_email_domains",
             tuple(domain.strip().lower().lstrip("@") for domain in self.allowed_email_domains if domain.strip()),
         )
+
+        origins = []
+        for origin in self.trusted_origins:
+            origin = origin.strip().rstrip("/").lower()
+            if not origin:
+                continue
+            if not origin.startswith(("http://", "https://")) or origin.count("/") != 2:
+                raise ValueError(f"TRUSTED_ORIGINS phải có dạng https://ten-mien[:cổng], nhận được {origin!r}")
+            origins.append(origin)
+        object.__setattr__(self, "trusted_origins", tuple(origins))
 
     def email_allowed(self, email: str) -> bool:
         if not self.allowed_email_domains:
@@ -77,5 +89,7 @@ def get_settings() -> Settings:
         registration_enabled=_env_bool(env, "REGISTRATION_ENABLED", "true"),
         allowed_email_domains=tuple(env.get("ALLOWED_EMAIL_DOMAINS", "").split(",")),
         password_hash_concurrency=_env_int(env, "PASSWORD_HASH_CONCURRENCY", 4),
+        register_max_per_hour=_env_int(env, "REGISTER_MAX_PER_HOUR", 20),
+        trusted_origins=tuple(env.get("TRUSTED_ORIGINS", "").split(",")),
         auto_migrate=_env_bool(env, "AUTO_MIGRATE", "true"),
     )

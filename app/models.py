@@ -80,3 +80,24 @@ class LoginFailure(Base):
     email: Mapped[str] = mapped_column(String(255), index=True)
     ip: Mapped[str] = mapped_column(String(64), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, index=True)
+
+
+class ChatUsage(Base):
+    """Một lượt gọi chatbot. Tách khỏi lịch sử chat để xóa lịch sử không làm mất giới hạn."""
+
+    __tablename__ = "chat_usage"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, index=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class RegisterAttempt(Base):
+    """Một lần gọi đăng ký, để giới hạn số tài khoản mỗi IP tạo được trong một giờ."""
+
+    __tablename__ = "register_attempts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ip: Mapped[str] = mapped_column(String(64), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, index=True)

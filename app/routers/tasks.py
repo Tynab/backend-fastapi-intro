@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..dependencies import current_user, get_db
@@ -8,6 +9,15 @@ from ..schemas import TaskCreate, TaskOut, TaskUpdate, UserBrief
 from ..task_service import visible_task, visible_tasks_query
 
 router = APIRouter(prefix="/api", tags=["tasks"])
+
+
+def commit_or_422(db: Session) -> None:
+    """Người được giao có thể vừa xóa tài khoản giữa lúc kiểm tra và lúc ghi: báo 422 thay vì 500."""
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=422, detail="Người được giao không tồn tại") from None
 
 
 @router.get("/users", response_model=list[UserBrief])
@@ -44,7 +54,7 @@ def create_task(payload: TaskCreate, db: Session = Depends(get_db), user: User =
         created_by_id=user.id, assignee_id=assignee_id,
     )
     db.add(task)
-    db.commit()
+    commit_or_422(db)
     db.refresh(task)
     return task
 
@@ -76,7 +86,7 @@ def update_task(task_id: int, payload: TaskUpdate, db: Session = Depends(get_db)
             value = value.value
         setattr(task, field, value)
     task.updated_at = now_utc()
-    db.commit()
+    commit_or_422(db)
     db.refresh(task)
     return task
 

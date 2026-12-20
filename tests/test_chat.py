@@ -1,13 +1,15 @@
 import logging
 from datetime import timedelta
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
-from openai import APIConnectionError
-from sqlalchemy import select
+from openai import APIConnectionError, APITimeoutError, BadRequestError
+from sqlalchemy import func, select
 
 from app import ai_service
-from app.models import ChatMessage, Task, User, now_utc
+from app.models import ChatMessage, ChatUsage, Task, User, now_utc
+from tests.conftest import PASSWORD
 
 
 def test_chat_only_receives_visible_tasks_and_has_limit(app, account):
@@ -66,9 +68,13 @@ def test_provider_error_returns_502_and_saves_nothing(app, account):
 
 def add_pending_question(app, user_id: int, minutes_ago: float = 0) -> None:
     with app.state.session_factory() as db:
-        db.add(ChatMessage(user_id=user_id, role="user", content="Đang chờ",
-                           created_at=now_utc() - timedelta(minutes=minutes_ago)))
+        db.add(ChatUsage(user_id=user_id, created_at=now_utc() - timedelta(minutes=minutes_ago)))
         db.commit()
+
+
+def usage_count(app) -> int:
+    with app.state.session_factory() as db:
+        return db.scalar(select(func.count(ChatUsage.id)))
 
 
 def test_one_question_at_a_time_per_user(app, account):
@@ -90,16 +96,68 @@ def test_stale_pending_question_does_not_block(make_app, account):
 
 def test_question_counts_while_waiting_for_ai(app, account):
     lan = account(app, "Lan", "lan@example.com")
-    stored = []
+    seen = []
 
     def slow_provider(message, history, tasks, **kwargs):
         with app.state.session_factory() as db:
-            stored.extend(db.scalars(select(ChatMessage.content)).all())
+            seen.append(db.scalar(select(func.count(ChatUsage.id)).where(ChatUsage.completed_at.is_(None))))
         return "OK"
 
     app.state.chat_provider = slow_provider
     assert lan.post("/api/chat", json={"message": "Câu hỏi"}).status_code == 200
-    assert stored == ["Câu hỏi"]  # đã được lưu (và tính lượt) trước khi AI trả lời
+    assert seen == [1]  # lượt dùng được ghi (và tính) trước khi AI trả lời
+    with app.state.session_factory() as db:
+        assert db.scalar(select(ChatUsage.completed_at)) is not None
+
+
+def test_clearing_history_keeps_the_hourly_limit(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    assert lan.post("/api/chat", json={"message": "Một"}).status_code == 200
+    assert lan.post("/api/chat", json={"message": "Hai"}).status_code == 200
+    assert lan.delete("/api/chat/history").status_code == 204
+    assert lan.post("/api/chat", json={"message": "Ba"}).status_code == 429
+
+
+def test_clearing_history_does_not_release_a_pending_question(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    add_pending_question(app, lan.get("/api/auth/me").json()["id"])
+    assert lan.delete("/api/chat/history").status_code == 204
+    assert lan.post("/api/chat", json={"message": "Xin chào"}).status_code == 429
+
+
+def fail_with(app, error):
+    def provider(*args, **kwargs):
+        raise error
+
+    app.state.chat_provider = provider
+
+
+REQUEST = httpx.Request("POST", "https://api.openai.com/v1/responses")
+
+
+@pytest.mark.parametrize(("error", "refunded"), [
+    (APIConnectionError(request=REQUEST), True),
+    (BadRequestError("bad", response=httpx.Response(400, request=REQUEST), body=None), True),
+    (APITimeoutError(request=REQUEST), False),
+    (RuntimeError("Model không trả về nội dung (status=incomplete)"), False),
+])
+def test_only_unbilled_failures_are_refunded(app, account, error, refunded):
+    lan = account(app, "Lan", "lan@example.com")
+    fail_with(app, error)
+    assert lan.post("/api/chat", json={"message": "Xin chào"}).status_code == 502
+    assert usage_count(app) == (0 if refunded else 1)
+    assert lan.get("/api/chat/history").json() == []
+    # Lượt bị tính vẫn không chặn câu hỏi tiếp theo vì nó đã kết thúc.
+    app.state.chat_provider = ai_service.ask_demo
+    assert lan.post("/api/chat", json={"message": "Thử lại"}).status_code == 200
+
+
+def test_usage_is_removed_with_the_account(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    lan.post("/api/chat", json={"message": "Xin chào"})
+    assert usage_count(app) == 1
+    assert lan.request("DELETE", "/api/auth/me", json={"password": PASSWORD}).status_code == 204
+    assert usage_count(app) == 0
 
 
 def test_clear_history(app, account):

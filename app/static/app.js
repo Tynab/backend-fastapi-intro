@@ -78,6 +78,7 @@ async function showApp(user) {
 
 function renderAssignees() {
   const select = $("task-assignee");
+  const previous = select.value;  // giữ lựa chọn đang dở khi danh sách được tải lại
   select.replaceChildren();
   for (const user of state.users) {
     const option = document.createElement("option");
@@ -85,7 +86,8 @@ function renderAssignees() {
     option.textContent = user.id === state.user.id ? `${user.name} (tôi)` : user.name;
     select.append(option);
   }
-  select.value = String(state.user.id);
+  const stillThere = state.users.some((user) => String(user.id) === previous);
+  select.value = stillThere ? previous : String(state.user.id);
 }
 
 function renderTasks() {

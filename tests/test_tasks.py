@@ -1,4 +1,9 @@
+import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+
+from app.models import Task
+from app.routers.tasks import commit_or_422
 
 
 def user_id(client) -> int:
@@ -140,3 +145,13 @@ def test_timestamps_are_returned_in_utc(app, account):
     task = lan.post("/api/tasks", json={"title": "Giờ"}).json()
     for field in ("created_at", "updated_at"):
         assert task[field].endswith("Z") or task[field].endswith("+00:00"), task[field]
+
+
+def test_assignee_deleted_mid_request_gives_422(app, account):
+    lan = account(app, "Lan", "lan@example.com")
+    lan_id = user_id(lan)
+    with app.state.session_factory() as db:
+        db.add(Task(title="Mồ côi", created_by_id=lan_id, assignee_id=9999))
+        with pytest.raises(HTTPException) as error:
+            commit_or_422(db)
+    assert error.value.status_code == 422

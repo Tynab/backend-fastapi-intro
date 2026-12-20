@@ -109,7 +109,7 @@ def test_other_urls_are_left_alone():
 ENV_NAMES = (
     "DATABASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_MAX_OUTPUT_TOKENS", "AI_MODE", "COOKIE_SECURE",
     "AI_MAX_REQUESTS_PER_HOUR", "LOGIN_MAX_FAILURES", "REGISTRATION_ENABLED", "ALLOWED_EMAIL_DOMAINS",
-    "PASSWORD_HASH_CONCURRENCY", "AUTO_MIGRATE",
+    "PASSWORD_HASH_CONCURRENCY", "AUTO_MIGRATE", "REGISTER_MAX_PER_HOUR", "TRUSTED_ORIGINS",
 )
 
 
@@ -133,7 +133,9 @@ def test_settings_parse_env(clean_env):
     clean_env.setenv("OPENAI_MODEL", "")
     clean_env.setenv("ALLOWED_EMAIL_DOMAINS", "Company.vn, @partner.vn,")
     clean_env.setenv("REGISTRATION_ENABLED", "false")
+    clean_env.setenv("TRUSTED_ORIGINS", "https://a.example.com/, http://localhost:3000")
     settings = get_settings()
+    assert settings.trusted_origins == ("https://a.example.com", "http://localhost:3000")
     assert settings.allowed_email_domains == ("company.vn", "partner.vn")
     assert settings.registration_enabled is False
     assert settings.email_allowed("a@COMPANY.vn") and not settings.email_allowed("a@gmail.com")
@@ -152,6 +154,9 @@ def test_settings_parse_env(clean_env):
     ("PASSWORD_HASH_CONCURRENCY", "0"),
     ("OPENAI_MAX_OUTPUT_TOKENS", "5"),
     ("REGISTRATION_ENABLED", "sometimes"),
+    ("REGISTER_MAX_PER_HOUR", "0"),
+    ("TRUSTED_ORIGINS", "taskflow.example.com"),
+    ("TRUSTED_ORIGINS", "https://taskflow.example.com/app"),
 ])
 def test_settings_reject_bad_values(clean_env, name, value):
     clean_env.setenv(name, value)
@@ -200,9 +205,51 @@ def test_database_created_before_alembic_is_upgraded(empty_engine):
     tables = set(inspect(engine).get_table_names())
     assert {"login_failures", "alembic_version"} <= tables
     with engine.connect() as connection:
-        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0002"
+        assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0003"
         assert connection.execute(text("SELECT count(*) FROM users")).scalar() == 1
     assert schema_diff(engine) == []
+
+
+def test_database_created_by_the_first_polished_release_is_upgraded(empty_engine):
+    """Bản PR #1 (trước Alembic) đã tạo sẵn index ix_login_sessions_expires_at bằng create_all()."""
+    engine = empty_engine
+    config = alembic_config()
+    with engine.begin() as connection:
+        config.attributes["connection"] = connection
+        command.upgrade(config, "0001")
+        connection.execute(text("DROP TABLE alembic_version"))
+        connection.execute(text("CREATE INDEX ix_login_sessions_expires_at ON login_sessions (expires_at)"))
+    upgrade_database(engine)
+    assert schema_diff(engine) == []
+
+
+def test_concurrent_startups_migrate_once(empty_engine):
+    import threading
+
+    errors = []
+
+    def start():
+        try:
+            upgrade_database(empty_engine)
+        except Exception as error:  # noqa: BLE001
+            errors.append(error)
+
+    if empty_engine.dialect.name != "postgresql":
+        pytest.skip("Khóa migration giữa các worker chỉ áp dụng cho PostgreSQL")
+    threads = [threading.Thread(target=start) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert schema_diff(empty_engine) == []
+
+
+def test_trusted_origins_allow_writes_behind_a_proxy(make_app):
+    app = make_app(trusted_origins=("https://TaskFlow.example.com/",))
+    client = TestClient(app)
+    assert client.post("/api/auth/logout", headers={"Origin": "https://taskflow.example.com"}).status_code == 204
+    assert client.post("/api/auth/logout", headers={"Origin": "https://other.example.com"}).status_code == 403
 
 
 def test_startup_can_skip_migrations(tmp_path):
